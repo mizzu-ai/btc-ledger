@@ -1,13 +1,54 @@
+// BTC Ledger bot: causal adaptive EMA trend system (Node 22, exact BigInt only).
+//
+// Universe: ETH, SOL, RAY on 15-minute candles quoted in pBTC. Starts with
+// 1 BTC (1_000_000_000_000 pBTC). No floats for money math, no randomness,
+// no Date/time, no network: two runs on the same candles give identical
+// decisions.
+//
+// Signals (per asset, closes only — the bot never looks ahead):
+//   - EMA fast, span 12 (alpha 2/13) and EMA slow, span 24 (alpha 2/25),
+//     both seeded at the first close, kept in one consistent scale
+//     (price x 1000) so closes and EMAs are always comparable.
+//   - Buy signal at candle k (k >= 24, i.e. from the 25th candle):
+//       fast > slow AND close/slow - 1 >= 0.008 AND slow rising vs the
+//       previous step.
+//   - Holds at most ONE asset: when flat and signals exist, buys 100% of
+//     total holdings E in the strongest signaling asset (highest
+//     close/slow - 1), issued only on that asset's own line.
+//   - Exit: when holding an asset and fast < slow on that asset's line,
+//     sells 100%.
+//
+// The bot keeps an internal ledger that mirrors the house engine so its own
+// view of balances never drifts from the grader's: a pending order fills at
+// the asset's next candle open, 0.3% fee (9970/10000), buy spend =
+// floor(E * pct / 100); a sell's quantity is fixed at decision time exactly
+// like the engine (want = floor(E * pct / 100), qty =
+// floor(want * 10^12 / close), capped at the position).
+
 const STEP_MS = 15 * 60_000;
+const SCALE = 1000n; // EMA scale: one price unit = 1000 scaled units
+const QTY_PER_UNIT = 10n ** 12n;
 const HOLD = { action: 'hold' } as const;
+
+interface Pending {
+  side: 'buy' | 'sell';
+  t: number;
+  pct: number;
+  spend?: bigint; // buy: pBTC committed at decision time
+  qty?: bigint; // sell: asset quantity fixed at decision time
+}
 
 interface AssetLedger {
   heldQty: bigint;
-  pending: { side: 'buy' | 'sell'; t: number; requestedPct: number; spend?: bigint } | null;
+  pending: Pending | null;
   lastClose: bigint | null;
-  emaShort: bigint | null; // scaled by 1000
-  emaLong: bigint | null; // scaled by 1000
-  lastSignalLine: number;
+  emaFast: bigint | null; // scaled by 1000
+  emaSlow: bigint | null; // scaled by 1000
+  prevSlow: bigint | null; // slow EMA of the previous step, scaled by 1000
+  candles: number; // candles seen for this asset
+  lastSignalNum: bigint | null; // close - slow of the latest signal, scaled
+  lastSignalDen: bigint | null; // slow EMA of the latest signal, scaled
+  lastSignalStep: number; // 0-based step index of the latest signal
 }
 
 const assets = new Map<string, AssetLedger>();
@@ -23,6 +64,47 @@ async function* stdinLines(): AsyncGenerator<string> {
     }
   }
   if (rest.length > 0) yield rest.toString('utf8');
+}
+
+function totalHoldings(): bigint {
+  let e = btcBalance;
+  for (const [, a] of assets) {
+    if (a.heldQty > 0n && a.lastClose !== null) {
+      e += (a.heldQty * a.lastClose) / QTY_PER_UNIT;
+    }
+  }
+  return e;
+}
+
+function anyPosition(): boolean {
+  for (const [, a] of assets) if (a.heldQty > 0n) return true;
+  return false;
+}
+
+function anyPending(): boolean {
+  for (const [, a] of assets) if (a.pending !== null) return true;
+  return false;
+}
+
+// Is this asset's latest signal strength >= every other asset's latest
+// signal strength? Strength is (close - slow) / slow, compared exactly by
+// cross-multiplication. A rival's signal counts only if it fired on the
+// current or immediately previous step: older signals are stale, and an
+// asset that is not signaling now must not block an entry. An asset with
+// no (fresh) signal does not block.
+function isStrongest(a: AssetLedger): boolean {
+  if (a.lastSignalNum === null || a.lastSignalDen === null) return false;
+  const currentStep = a.candles - 1;
+  for (const [, o] of assets) {
+    if (o === a) continue;
+    if (o.lastSignalNum === null || o.lastSignalDen === null) continue;
+    if (o.lastSignalStep < currentStep - 1) continue;
+    // aNum/aDen >= oNum/oDen  <=>  aNum * oDen >= oNum * aDen
+    if (a.lastSignalNum * o.lastSignalDen < o.lastSignalNum * a.lastSignalDen) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function decide(line: string): object {
@@ -51,9 +133,13 @@ function decide(line: string): object {
       heldQty: 0n,
       pending: null,
       lastClose: null,
-      emaShort: null,
-      emaLong: null,
-      lastSignalLine: -999,
+      emaFast: null,
+      emaSlow: null,
+      prevSlow: null,
+      candles: 0,
+      lastSignalNum: null,
+      lastSignalDen: null,
+      lastSignalStep: -1,
     };
     assets.set(asset, a);
   }
@@ -62,86 +148,89 @@ function decide(line: string): object {
   const openVal = BigInt(open);
   const closeVal = BigInt(close);
 
-  // Simulate pending fill if exactly next step
+  // Simulate a pending fill at this asset's next candle open (0.3% fee),
+  // exactly like the house engine: the order fills before this step's lines.
   if (a.pending !== null && tNum === a.pending.t + STEP_MS) {
     if (a.pending.side === 'buy') {
       const spend = a.pending.spend ?? 0n;
-      // fee 0.3%: floor(spend * 9970 / 10000)
       const afterFee = (spend * 9970n) / 10000n;
-      const qty = (afterFee * 10n ** 12n) / openVal;
+      const qty = (afterFee * QTY_PER_UNIT) / openVal;
       if (qty > 0n && btcBalance >= spend) {
         btcBalance -= spend;
         a.heldQty += qty;
       }
     } else {
-      // sell
-      // amount sold = floor(floor(E * pct / 100) * 10^12 / open), or whole position if >= position
-      // We approximate E as btcBalance + sum(value(pos, lastClose))
-      let totalE = btcBalance;
-      for (const [, asst] of assets) {
-        if (asst.heldQty > 0n && asst.lastClose !== null) {
-          totalE += (asst.heldQty * asst.lastClose) / (10n ** 12n);
-        }
-      }
-      const targetSpend = (totalE * BigInt(a.pending.requestedPct)) / 100n;
-      const sellQty = (targetSpend * (10n ** 12n)) / openVal;
-      const actualSold = sellQty > a.heldQty ? a.heldQty : sellQty;
-      if (actualSold > 0n) {
-        const val = (actualSold * openVal) / (10n ** 12n);
+      const qty = a.pending.qty ?? 0n;
+      const sold = qty > a.heldQty ? a.heldQty : qty;
+      if (sold > 0n) {
+        const val = (sold * openVal) / QTY_PER_UNIT;
         const proceeds = (val * 9970n) / 10000n;
         btcBalance += proceeds;
-        a.heldQty -= actualSold;
+        a.heldQty -= sold;
       }
     }
   }
   a.pending = null;
   a.lastClose = closeVal;
 
-  // Update EMAs (alpha short = 2/13 ≈ 0.1538, long = 2/25 ≈ 0.08)
-  // Scaled by 1000
-  if (a.emaShort === null) {
-    a.emaShort = closeVal / 1000n; // approximate scale
-    a.emaLong = closeVal / 1000n;
+  // Update EMAs in one consistent scale (price x 1000), seeded at the
+  // first close. Fast span 12: alpha 2/13. Slow span 24: alpha 2/25.
+  const scaledClose = closeVal * SCALE;
+  if (a.emaFast === null || a.emaSlow === null) {
+    a.emaFast = scaledClose;
+    a.emaSlow = scaledClose;
+    a.prevSlow = null;
   } else {
-    // short alpha ~ 154 / 1000
-    a.emaShort = (154n * (closeVal / 1000n) + 846n * a.emaShort) / 1000n;
-    // long alpha ~ 77 / 1000 (span ~26)
-    a.emaLong = (77n * (closeVal / 1000n) + 923n * a.emaLong) / 1000n;
+    a.prevSlow = a.emaSlow;
+    a.emaFast = (2n * scaledClose + 11n * a.emaFast) / 13n;
+    a.emaSlow = (2n * scaledClose + 23n * a.emaSlow) / 25n;
+  }
+  a.candles += 1;
+
+  const e = totalHoldings();
+  const fast = a.emaFast;
+  const slow = a.emaSlow;
+
+  // Buy signal at step k >= 24: fast > slow, close at least 0.8% above
+  // slow, and slow rising vs the previous step. (close/slow - 1 >= 0.008
+  // is (close - slow) * 1000 >= 8 * slow, in scaled units.)
+  const signals =
+    a.candles >= 25 &&
+    fast > slow &&
+    (scaledClose - slow) * 1000n >= 8n * slow &&
+    a.prevSlow !== null &&
+    slow > a.prevSlow;
+  if (signals) {
+    a.lastSignalNum = scaledClose - slow;
+    a.lastSignalDen = slow;
+    a.lastSignalStep = a.candles - 1;
   }
 
-  // Calculate total holdings E for sizing and drawdown check
-  let E = btcBalance;
-  for (const [, asst] of assets) {
-    if (asst.heldQty > 0n && asst.lastClose !== null) {
-      E += (asst.heldQty * asst.lastClose) / (10n ** 12n);
+  // Exit: holding this asset and fast < slow on its own line -> sell 100%.
+  if (a.heldQty > 0n && a.pending === null && fast < slow) {
+    const want = (e * 100n) / 100n;
+    const q = (want * QTY_PER_UNIT) / closeVal;
+    const amount = q >= a.heldQty ? a.heldQty : q;
+    if (amount > 0n) {
+      a.pending = { side: 'sell', t: tNum, pct: 100, qty: amount };
+      return { action: 'sell', pct: 100 };
     }
+    return HOLD;
   }
 
-  // Strategy logic:
-  // Buy if emaShort > emaLong and close > emaLong, and not currently holding full position (heldQty == 0)
-  // Sell if emaShort < emaLong and heldQty > 0
-  const isBull = a.emaShort > a.emaLong && closeVal > a.emaLong;
-  const isBear = a.emaShort < a.emaLong;
-
-  if (isBull && a.heldQty === 0n) {
-    // Check if we have enough btc balance for 50% buy
-    let pct = 50;
-    const spend = (E * BigInt(pct)) / 100n;
-    if (spend > btcBalance) {
-      pct = Number((btcBalance * 100n) / E);
+  // Entry: flat, nothing pending, this asset signals, and it is the
+  // strongest signaling asset -> buy 100% of total holdings E.
+  if (
+    signals &&
+    !anyPosition() &&
+    !anyPending() &&
+    isStrongest(a)
+  ) {
+    const spend = (e * 100n) / 100n;
+    if (spend > 0n && btcBalance >= spend) {
+      a.pending = { side: 'buy', t: tNum, pct: 100, spend };
+      return { action: 'buy', pct: 100 };
     }
-    if (pct < 20) {
-      return HOLD;
-    }
-    const finalSpend = (E * BigInt(pct)) / 100n;
-    if (btcBalance >= finalSpend && finalSpend > 0n) {
-      a.pending = { side: 'buy', t: tNum, requestedPct: pct, spend: finalSpend };
-      return { action: 'buy', pct };
-    }
-  } else if (isBear && a.heldQty > 0n) {
-    const pct = 100;
-    a.pending = { side: 'sell', t: tNum, requestedPct: pct };
-    return { action: 'sell', pct };
   }
 
   return HOLD;
